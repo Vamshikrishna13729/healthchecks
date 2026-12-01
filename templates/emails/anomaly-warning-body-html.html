@@ -1,0 +1,25 @@
+{% extends "emails/base.html" %}
+{% load hc_extras tz %}
+
+{% block content %}
+{% timezone tz %}
+The check <a href="{{ check.cloaked_url }}"><strong>{{ check.name_then_code }}</strong></a>
+received a ping at an unusual time. The time since its previous ping was unusual
+compared with its recent history.<br /><br />
+
+The check has not gone down, but its schedule may be drifting.<br /><br />
+
+{% if check.project.name %}<strong>Project:</strong> {{ check.project.name }}<br />{% endif %}
+<strong>Unusual ping at:</strong> {{ check.last_anomaly|date:"r" }}<br />
+<strong>Sensitivity:</strong> {{ check.get_anomaly_sensitivity_display }}<br /><br />
+
+You will not get another warning for this check until its pings return to normal.
+
+<br>
+<p style="color: #666666; font-size: 90%">
+&mdash;<br>
+Don't want to receive these notifications?
+<a href="{{ unsub_link }}" target="_blank" style="color: #666666; text-decoration: underline;">Unsubscribe</a>.
+</p>
+{% endtimezone %}
+{% endblock %}

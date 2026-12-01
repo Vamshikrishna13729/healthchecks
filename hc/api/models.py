@@ -230,6 +230,8 @@ class Check(models.Model):
     last_duration = models.DurationField(null=True, blank=True)
     has_confirmation_link = models.BooleanField(default=False)
     last_anomaly = models.DateTimeField(null=True, blank=True)
+    anomaly_open = models.BooleanField(default=False)
+    anomaly_alert_pending = models.BooleanField(default=False)
     alert_after = models.DateTimeField(null=True, blank=True, editable=False)
     status = models.CharField(max_length=6, choices=STATUSES, default="new")
 
@@ -591,7 +593,7 @@ class Check(models.Model):
             self.prune()
 
     def check_anomaly(self, ping_time: datetime) -> None:
-        """Set last_anomaly to ping_time if the latest ping interval is unusual."""
+        """Record an unusual latest ping interval and queue a warning for it."""
         pings = self.ping_set.filter(models.Q(kind__isnull=True) | models.Q(kind=""))
         times = pings.order_by("-id").values_list("created", flat=True)
         gaps = intervals(list(times[: MAX_HISTORY + 2]))
@@ -599,8 +601,16 @@ class Check(models.Model):
             return
 
         history, latest = gaps[:-1], gaps[-1]
+        q = Check.objects.filter(id=self.id)
         if is_anomalous(history, latest, self.anomaly_sensitivity):
-            Check.objects.filter(id=self.id).update(last_anomaly=ping_time)
+            q.update(last_anomaly=ping_time)
+            # Queue one warning per run of anomalous pings. The filter makes this
+            # safe when several pings for the same check arrive at once.
+            q.filter(anomaly_open=False).update(
+                anomaly_open=True, anomaly_alert_pending=True
+            )
+        else:
+            q.filter(anomaly_open=True).update(anomaly_open=False)
 
     def prune(self, wait: bool = False) -> None:
         """Remove old pings and notifications."""
