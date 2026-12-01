@@ -1,0 +1,28 @@
+{% load hc_extras linemode tz %}{% linemode %}
+{% timezone tz %}
+
+{% line %}The check "{{ check.name_then_code|safe }}" received a ping at an unusual time.{% endline %}
+{% line %}The time since its previous ping was unusual compared with its recent history.{% endline %}
+{% line %}The check has not gone down, but its schedule may be drifting.{% endline %}
+{% line %}{% endline %}
+
+{% line %}View on {% site_name %}:{% endline %}
+{% line %}{{ check.cloaked_url }}{% endline %}
+{% line %}{% endline %}
+
+{% line %}Details:{% endline %}
+{% line %}--------{% endline %}
+{% if check.project.name %}
+    {% line %}Project: {{ check.project.name|safe }}{% endline %}
+{% endif %}
+{% line %}Unusual ping at: {{ check.last_anomaly|date:"r" }}{% endline %}
+{% line %}Sensitivity: {{ check.get_anomaly_sensitivity_display }}{% endline %}
+{% line %}{% endline %}
+
+{% line %}You will not get another warning for this check until its pings return to normal.{% endline %}
+{% line %}{% endline %}
+{% line %}--{% endline %}
+{% line %}Unsubscribe: {{ unsub_link }}{% endline %}
+
+{% endtimezone %}
+{% endlinemode %}

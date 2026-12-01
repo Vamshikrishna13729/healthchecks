@@ -124,6 +124,11 @@ def flapping_notice(to: str, ctx: dict[str, Any]) -> None:
     send(m, block=True)
 
 
+def anomaly_warning(to: str, ctx: dict[str, Any], headers: dict[str, str]) -> None:
+    m = make_message("anomaly-warning", to, ctx, headers=headers)
+    send(m, block=True)
+
+
 def deletion_notice(to: str, ctx: dict[str, Any]) -> None:
     m = make_message("deletion-notice", to, ctx)
     send(m, block=True)

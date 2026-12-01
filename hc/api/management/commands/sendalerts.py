@@ -15,7 +15,9 @@ from django.core.management.base import BaseCommand
 from django.db import close_old_connections, connection
 from django.utils.timezone import now
 
+from hc.accounts.models import Profile
 from hc.api.models import Check, Flip
+from hc.lib import emails
 from hc.lib.statsd import statsd
 
 logger = logging.getLogger("hc")
@@ -52,6 +54,42 @@ def notify(flip: Flip) -> str | None:
 
     statsd.timing("hc.sendalerts.dwellTime", send_start - flip.created)
     statsd.timing("hc.sendalerts.sendTime", now() - send_start)
+    return "\n".join(logs)
+
+
+def notify_anomaly(check: Check) -> str | None:
+    """Send an anomaly warning to the check's email integrations."""
+    if not connection.in_atomic_block:
+        close_old_connections()
+
+    channels = check.channel_set.filter(kind="email", disabled=False)
+    logs = [f"{check.code} has an anomaly"]
+    for ch in channels:
+        code8 = str(ch.code)[:8]
+        if not ch.email_verified or not ch.email.notify_down:
+            logs.append(f"  {code8} (email) Skipped")
+            continue
+
+        try:
+            profile = Profile.objects.get(user__email=ch.email.value)
+        except Profile.DoesNotExist:
+            profile = Profile.objects.for_user(ch.project.owner)
+
+        unsub_link = ch.get_unsub_link()
+        headers = {
+            "List-Unsubscribe": f"<{unsub_link}>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        }
+        ctx = {"check": check, "unsub_link": unsub_link, "tz": profile.tz}
+        try:
+            emails.anomaly_warning(ch.email.value, ctx, headers)
+        except Exception as e:
+            logs.append(f"  {code8} (email) Error: {e}")
+            statsd.incr("hc.notifications.anomaly.fail")
+        else:
+            logs.append(f"  {code8} (email) OK")
+            statsd.incr("hc.notifications.anomaly.success")
+
     return "\n".join(logs)
 
 
@@ -117,6 +155,33 @@ class Command(BaseCommand):
 
         statsd.incr("hc.sendalerts.processFlip")
         f = self.executor.submit(notify, flip)
+        f.add_done_callback(self.on_notify_done)
+        return True
+
+    def process_one_anomaly(self) -> bool:
+        """Find a check with a pending anomaly warning, send the warning.
+
+        Return True if the main loop should continue right away.
+
+        """
+
+        if not self.seats.acquire(timeout=1):
+            return False  # Workers busy, main thread should wait a bit
+
+        check = Check.objects.filter(anomaly_alert_pending=True).first()
+        if check is None:
+            self.seats.release()
+            return False  # No work found
+
+        # Mark the warning as handled, so it is sent once:
+        q = Check.objects.filter(id=check.id, anomaly_alert_pending=True)
+        if q.update(anomaly_alert_pending=False) != 1:
+            self.seats.release()
+            # Another sendalerts process got there first.
+            return True
+
+        statsd.incr("hc.sendalerts.processAnomaly")
+        f = self.executor.submit(notify_anomaly, check)
         f.add_done_callback(self.on_notify_done)
         return True
 
@@ -205,6 +270,10 @@ class Command(BaseCommand):
 
             # Submit unprocessed flips to the self.executor
             while self.process_one_flip() and not self.shutdown:
+                pass
+
+            # Submit pending anomaly warnings to the self.executor
+            while self.process_one_anomaly() and not self.shutdown:
                 pass
 
             # Either all workers are busy or there are no unprocessed flips.

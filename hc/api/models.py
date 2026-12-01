@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 
 from hc.accounts.models import Project
 from hc.api import transports
+from hc.lib.anomaly import MAX_HISTORY, intervals, is_anomalous
 from hc.lib import emails
 from hc.lib.date import month_boundaries, seconds_in_month
 from hc.lib.s3 import GetObjectError, get_object, put_object, remove_objects
@@ -127,6 +128,9 @@ class CheckDict(TypedDict):
     last_ping: str | None
     next_ping: str | None
     manual_resume: bool
+    anomaly_enabled: bool
+    anomaly_sensitivity: str
+    last_anomaly: str | None
     methods: str
     subject: str
     subject_fail: str
@@ -211,6 +215,12 @@ class Check(models.Model):
     failure_kw = models.CharField(max_length=200, blank=True)
     methods = models.CharField(max_length=30, blank=True)
     manual_resume = models.BooleanField(default=False)
+    anomaly_enabled = models.BooleanField(default=False)
+    anomaly_sensitivity = models.CharField(
+        max_length=10,
+        default="medium",
+        choices=(("low", "Low"), ("medium", "Medium"), ("high", "High")),
+    )
     badge_key = models.UUIDField(default=uuid.uuid4, unique=True)
 
     n_pings = models.IntegerField(default=0)
@@ -219,6 +229,9 @@ class Check(models.Model):
     last_start_rid = models.UUIDField(null=True)
     last_duration = models.DurationField(null=True, blank=True)
     has_confirmation_link = models.BooleanField(default=False)
+    last_anomaly = models.DateTimeField(null=True, blank=True)
+    anomaly_open = models.BooleanField(default=False)
+    anomaly_alert_pending = models.BooleanField(default=False)
     alert_after = models.DateTimeField(null=True, blank=True, editable=False)
     status = models.CharField(max_length=6, choices=STATUSES, default="new")
 
@@ -450,6 +463,9 @@ class Check(models.Model):
             "last_ping": isostring(self.last_ping),
             "next_ping": isostring(self.get_grace_start()),
             "manual_resume": self.manual_resume,
+            "anomaly_enabled": self.anomaly_enabled,
+            "anomaly_sensitivity": self.anomaly_sensitivity,
+            "last_anomaly": isostring(self.last_anomaly),
             "methods": self.methods,
             "subject": self.success_kw if self.filter_subject else "",
             "subject_fail": self.failure_kw if self.filter_subject else "",
@@ -568,9 +584,33 @@ class Check(models.Model):
         if ping.object_size:
             put_object(self.code, ping.n, body)
 
+        # Run anomaly detection outside the transaction, to keep the lock short:
+        if self.anomaly_enabled and action == "success":
+            self.check_anomaly(ping.created)
+
         # Every 100 received pings, prune old pings and notifications:
         if self.n_pings % 100 == 0:
             self.prune()
+
+    def check_anomaly(self, ping_time: datetime) -> None:
+        """Record an unusual latest ping interval and queue a warning for it."""
+        pings = self.ping_set.filter(models.Q(kind__isnull=True) | models.Q(kind=""))
+        times = pings.order_by("-id").values_list("created", flat=True)
+        gaps = intervals(list(times[: MAX_HISTORY + 2]))
+        if not gaps:
+            return
+
+        history, latest = gaps[:-1], gaps[-1]
+        q = Check.objects.filter(id=self.id)
+        if is_anomalous(history, latest, self.anomaly_sensitivity):
+            q.update(last_anomaly=ping_time)
+            # Queue one warning per run of anomalous pings. The filter makes this
+            # safe when several pings for the same check arrive at once.
+            q.filter(anomaly_open=False).update(
+                anomaly_open=True, anomaly_alert_pending=True
+            )
+        else:
+            q.filter(anomaly_open=True).update(anomaly_open=False)
 
     def prune(self, wait: bool = False) -> None:
         """Remove old pings and notifications."""
